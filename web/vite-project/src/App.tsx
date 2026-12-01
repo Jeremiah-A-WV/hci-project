@@ -16,6 +16,15 @@ function App() {
   useEffect(() => {
     wsRef.current = new WebSocket('ws://localhost:8000/ws/telemetry');
 
+    const token = window.prompt('Enter your private drone pilot token');
+    wsRef.current.onopen = () => {
+      wsRef.current?.send(JSON.stringify({ token }));
+    };
+    const heartbeat = window.setInterval(() => {
+      if (wsRef.current?.readyState === WebSocket.OPEN) {
+        wsRef.current.send(JSON.stringify({ command: 'heartbeat' }));
+      }
+    }, 250);
     wsRef.current.onmessage = (event) => {
       const data = JSON.parse(event.data);
       setTelemetry(data);
@@ -26,77 +35,55 @@ function App() {
     };
 
     return () => {
+      window.clearInterval(heartbeat);
       if (wsRef.current) wsRef.current.close();
     };
   }, []);
 
   // Global Keyboard Listener for WASD Steering and Emergency Stop
   useEffect(() => {
-    const sendSteering = () => {
-      let pitch = 0;
-      let yaw = 0;
-      
-      const power = 5; // Speed for keyboard commands (0 to 100)
-
-      if (activeKeys.current.has('KeyW')) pitch += power;
-      if (activeKeys.current.has('KeyS')) pitch -= power;
-      if (activeKeys.current.has('KeyA')) yaw -= power;
-      if (activeKeys.current.has('KeyD')) yaw += power;
-      
-
-      if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
-        wsRef.current.send(JSON.stringify({ command: 'steer', pitch, yaw }));
+    const send = (data: object) => {
+      if (wsRef.current?.readyState === WebSocket.OPEN) {
+        wsRef.current.send(JSON.stringify(data));
       }
     };
-
+    const sendSteering = () => {
+      const keys = activeKeys.current;
+      send({ command: 'steer',
+        pitch: 40 * (Number(keys.has('KeyW')) - Number(keys.has('KeyS'))),
+        yaw: 50 * (Number(keys.has('KeyD')) - Number(keys.has('KeyA'))),
+        throttle: 40 * (Number(keys.has('KeyE')) - Number(keys.has('ShiftLeft'))),
+        roll: 0 });
+    };
     const handleKeyDown = (e: KeyboardEvent) => {
-    // ... (keep Takeoff, Land, Flip, and Spacebar checks)
-
-    let newPitch = telemetry.pitch;
-    let newYaw = telemetry.yaw;
-    let newThrottle = telemetry.throttle;
-    let newRoll = telemetry.roll;
-
-    // Standard WASD steering
-    if (e.code === 'KeyW') newPitch = 40;  
-    if (e.code === 'KeyS') newPitch = -40; 
-    if (e.code === 'KeyA') newYaw = -50;   
-    if (e.code === 'KeyD') newYaw = 50;    
-    
-    // Altitude Controls
-    if (e.code === 'KeyE') newThrottle = 40;        // Ascend
-    if (e.code === 'ShiftLeft') newThrottle = -40;  // Descend (Go Down)
-
-    if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
-      wsRef.current.send(JSON.stringify({ 
-          command: 'steer', pitch: newPitch, yaw: newYaw, roll: newRoll, throttle: newThrottle 
-      }));
-    }
-  };
-
-  const handleKeyUp = (e: KeyboardEvent) => {
-    let newPitch = telemetry.pitch;
-    let newYaw = telemetry.yaw;
-    let newThrottle = telemetry.throttle;
-    let newRoll = telemetry.roll;
-
-    if (e.code === 'KeyW' || e.code === 'KeyS') newPitch = 0;
-    if (e.code === 'KeyA' || e.code === 'KeyD') newYaw = 0;
-    if (e.code === 'KeyE' || e.code === 'ShiftLeft') newThrottle = 0;
-
-    if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
-      wsRef.current.send(JSON.stringify({ 
-          command: 'steer', pitch: newPitch, yaw: newYaw, roll: newRoll, throttle: newThrottle 
-      }));
-    }
-  };
-
+      if (e.code === 'Space') {
+        e.preventDefault();
+        activeKeys.current.clear();
+        send({ command: 'emergency_stop' });
+        return;
+      }
+      if (!['KeyW','KeyA','KeyS','KeyD','KeyE','ShiftLeft'].includes(e.code)) return;
+      activeKeys.current.add(e.code);
+      sendSteering();
+    };
+    const handleKeyUp = (e: KeyboardEvent) => {
+      if (activeKeys.current.delete(e.code)) sendSteering();
+    };
+    const clearKeys = () => {
+      activeKeys.current.clear();
+      sendSteering();
+      send({ command: 'land' });
+    };
+    const onVisibility = () => { if (document.hidden) clearKeys(); };
     window.addEventListener('keydown', handleKeyDown);
     window.addEventListener('keyup', handleKeyUp);
-    
+    window.addEventListener('blur', clearKeys);
+    document.addEventListener('visibilitychange', onVisibility);
     return () => {
       window.removeEventListener('keydown', handleKeyDown);
       window.removeEventListener('keyup', handleKeyUp);
+      window.removeEventListener('blur', clearKeys);
+      document.removeEventListener('visibilitychange', onVisibility);
     };
   }, []);
 
@@ -110,7 +97,7 @@ function App() {
           
           {telemetry.status.includes('EMERGENCY') && (
             <div style={{ position: 'absolute', top: 0, left: 0, width: '100%', height: '100%', backgroundColor: 'rgba(255,0,0,0.3)', display: 'flex', alignItems: 'center', justifyContent: 'center', color: 'white', fontSize: '3rem', fontWeight: 'bold' }}>
-              MOTORS KILLED
+              EMERGENCY REQUESTED
             </div>
           )}
 

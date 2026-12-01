@@ -3,6 +3,8 @@ import cv2
 import time
 import math
 import asyncio
+import secrets
+import threading
 from contextlib import asynccontextmanager
 
 # grab the real sleep before codrone breaks it
@@ -23,6 +25,12 @@ asyncio.sleep = _original_asyncio_sleep
 os.environ["MEDIAPIPE_DISABLE_GPU"] = "1"
 os.environ["CMIO_DISABLE_PORTRAIT_EFFECTS"] = "1"
 
+PILOT_TOKEN = os.environ.get("DRONE_PILOT_TOKEN")
+if not PILOT_TOKEN or len(PILOT_TOKEN) < 16:
+    raise RuntimeError("Set DRONE_PILOT_TOKEN to a private token of at least 16 characters")
+pilot_active = threading.Event()
+video_lock = threading.Lock()
+ALLOWED_ORIGINS = {"http://localhost:5173", "http://127.0.0.1:5173"}
 drone = FlightController(deadzone=0.08)
 detector = GestureDetector()
 cap = cv2.VideoCapture(0, cv2.CAP_AVFOUNDATION)
@@ -37,7 +45,7 @@ app = FastAPI(lifespan=lifespan)
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=list(ALLOWED_ORIGINS),
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -65,6 +73,11 @@ def process_video_frames():
             time.sleep(0.01)
             continue
 
+        if not pilot_active.is_set():
+            drone.land()
+        else:
+            drone.input_alive()
+
         frame = cv2.flip(frame, 1) # mirror it so it's not confusing
         h, w, _ = frame.shape
         now = time.time()
@@ -90,7 +103,7 @@ def process_video_frames():
         tracking = False
 
         # 2 hands up -> virtual steering wheel mode
-        if len(detected_hands) == 2 and drone.state in [FlightState.HOVERING, FlightState.NAVIGATING]:
+        if pilot_active.is_set() and len(detected_hands) == 2 and drone.state in [FlightState.HOVERING, FlightState.NAVIGATING]:
             tracking = True
 
             # chirp once when locking into steering wheel mode
@@ -126,7 +139,7 @@ def process_video_frames():
             telemetry_data["status"] = "DRIVING"
 
         # 1 hand up -> takeoff / land / finger tracking
-        elif len(detected_hands) == 1:
+        elif pilot_active.is_set() and len(detected_hands) == 1:
             in_driving_mode = False
             hand_lms = detected_hands[0].landmark
             is_pointing = detector.is_index_pointing(hand_lms)
@@ -179,8 +192,7 @@ def process_video_frames():
             telemetry_data["yaw"] = 0
 
         # keyboard-only flight when hands are down
-        elif not tracking and is_keyboard_driving and drone.state in [FlightState.HOVERING, FlightState.NAVIGATING]:
-            drone.state = FlightState.NAVIGATING
+        elif pilot_active.is_set() and not tracking and is_keyboard_driving and drone.state in [FlightState.HOVERING, FlightState.NAVIGATING]:
             drone._send_command({
                 "action": "move",
                 "roll": drone.keyboard_roll,
@@ -204,50 +216,74 @@ def process_video_frames():
 
 @app.get("/video_feed")
 async def video_feed():
-    return StreamingResponse(process_video_frames(), media_type="multipart/x-mixed-replace; boundary=frame")
+    from fastapi import HTTPException
+    if not video_lock.acquire(blocking=False):
+        raise HTTPException(status_code=409, detail="Camera already in use")
+    def stream():
+        try:
+            yield from process_video_frames()
+        finally:
+            drone.land()
+            video_lock.release()
+    return StreamingResponse(stream(), media_type="multipart/x-mixed-replace; boundary=frame")
 
 @app.websocket("/ws/telemetry")
 async def websocket_endpoint(websocket: WebSocket):
+    if websocket.headers.get("origin") not in ALLOWED_ORIGINS:
+        await websocket.close(code=1008)
+        return
     await websocket.accept()
+    owns_pilot = False
+    try:
+        auth = await asyncio.wait_for(websocket.receive_json(), timeout=5)
+        token = auth.get("token") if isinstance(auth, dict) else None
+        if not isinstance(token, str) or not secrets.compare_digest(token, PILOT_TOKEN) or pilot_active.is_set():
+            await websocket.close(code=1008)
+            return
+        pilot_active.set()
+        owns_pilot = True
 
-    async def listen_for_commands():
-        try:
+        async def listen():
             while True:
-                data = await websocket.receive_json()
+                data = await asyncio.wait_for(websocket.receive_json(), timeout=1.5)
+                if not isinstance(data, dict):
+                    raise ValueError("Invalid command")
                 cmd = data.get("command")
-
-                # react to keyboard stuff
+                if cmd == "heartbeat":
+                    continue
                 if cmd == "emergency_stop":
                     drone.emergency_stop()
-                elif cmd == "flip":
-                    drone.flip("l") # barrel roll
-                elif cmd == "takeoff":
+                elif cmd == "takeoff" and video_lock.locked():
                     drone.takeoff()
                 elif cmd == "land":
                     drone.land()
                 elif cmd == "steer":
-                    pitch = data.get("pitch", 0)
-                    yaw = data.get("yaw", 0)
-                    roll = data.get("roll", 0)
-                    throttle = data.get("throttle", 0)
-                    drone.update_keyboard_steering(pitch, yaw, roll, throttle)
-                    telemetry_data["pitch"] = pitch
-                    telemetry_data["yaw"] = yaw
-                    telemetry_data["roll"] = roll
-                    telemetry_data["throttle"] = throttle
-        except Exception:
-            pass
+                    values = [data.get(axis, 0) for axis in ("pitch", "yaw", "roll", "throttle")]
+                    if any(type(v) not in (int, float) or not math.isfinite(v) or not -100 <= v <= 100 for v in values):
+                        raise ValueError("Invalid steering")
+                    drone.update_keyboard_steering(*values)
 
-    listen_task = asyncio.create_task(listen_for_commands())
+        async def send():
+            while True:
+                snapshot = dict(telemetry_data)
+                snapshot.update(status=drone.state.name, battery=drone.battery,
+                                shield_active=drone.is_braking, fault=drone.fault)
+                await websocket.send_json(snapshot)
+                await asyncio.sleep(0.1)
 
-    try:
-        while True:
-            await websocket.send_json(telemetry_data)
-            await asyncio.sleep(0.1)
-    except Exception as e:
-        print(f"ws disconnected: {e}")
+        tasks = [asyncio.create_task(listen()), asyncio.create_task(send())]
+        try:
+            await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+    except Exception:
+        pass
     finally:
-        listen_task.cancel()
+        if owns_pilot:
+            pilot_active.clear()
+            drone.land()
 
 if __name__ == "__main__":
-    uvicorn.run(app, host="0.0.0.0", port=8000)
+    uvicorn.run(app, host="127.0.0.1", port=8000)

@@ -13,7 +13,7 @@ GESTURE_COOLDOWN_SEC = 2.0
 
 def main():
     # Initialize the separated modules
-    drone = FlightController(deadzone=15)
+    drone = FlightController(deadzone=0.08)
     detector = GestureDetector()
     
     cap = cv2.VideoCapture(0, cv2.CAP_AVFOUNDATION)
@@ -28,6 +28,7 @@ def main():
                 print("Ignoring empty camera frame.")
                 continue
 
+            drone.input_alive()
             frame = cv2.flip(frame, 1)
             h, w, _ = frame.shape
             now = time.time()
@@ -97,7 +98,10 @@ def main():
 
             cv2.imshow('CoDrone EDU Gesture Controller', frame)
 
-            if cv2.waitKey(1) & 0xFF == ord('q'):
+            key = cv2.waitKey(1) & 0xFF
+            if key == ord(' '):
+                drone.emergency_stop()
+            elif key == ord('q'):
                 break
 
     finally:
