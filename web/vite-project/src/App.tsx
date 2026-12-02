@@ -32,71 +32,49 @@ function App() {
 
   // Global Keyboard Listener for WASD Steering and Emergency Stop
   useEffect(() => {
+    const steeringKeys = new Set(['KeyW', 'KeyA', 'KeyS', 'KeyD']);
     const sendSteering = () => {
-      let pitch = 0;
-      let yaw = 0;
-      
-      const power = 5; // Speed for keyboard commands (0 to 100)
-
-      if (activeKeys.current.has('KeyW')) pitch += power;
-      if (activeKeys.current.has('KeyS')) pitch -= power;
-      if (activeKeys.current.has('KeyA')) yaw -= power;
-      if (activeKeys.current.has('KeyD')) yaw += power;
-      
-
-      if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
-        wsRef.current.send(JSON.stringify({ command: 'steer', pitch, yaw }));
+      const pitch = (activeKeys.current.has('KeyW') ? 40 : 0)
+        - (activeKeys.current.has('KeyS') ? 40 : 0);
+      const yaw = (activeKeys.current.has('KeyD') ? 50 : 0)
+        - (activeKeys.current.has('KeyA') ? 50 : 0);
+      if (wsRef.current?.readyState === WebSocket.OPEN) {
+        wsRef.current.send(JSON.stringify({
+          command: 'steer', pitch, yaw, roll: 0, throttle: 0
+        }));
       }
     };
-
     const handleKeyDown = (e: KeyboardEvent) => {
-    // ... (keep Takeoff, Land, Flip, and Spacebar checks)
-
-    let newPitch = telemetry.pitch;
-    let newYaw = telemetry.yaw;
-    let newThrottle = telemetry.throttle;
-    let newRoll = telemetry.roll;
-
-    // Standard WASD steering
-    if (e.code === 'KeyW') newPitch = 40;  
-    if (e.code === 'KeyS') newPitch = -40; 
-    if (e.code === 'KeyA') newYaw = -50;   
-    if (e.code === 'KeyD') newYaw = 50;    
-    
-    // Altitude Controls
-    if (e.code === 'KeyE') newThrottle = 40;        // Ascend
-    if (e.code === 'ShiftLeft') newThrottle = -40;  // Descend (Go Down)
-
-    if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
-      wsRef.current.send(JSON.stringify({ 
-          command: 'steer', pitch: newPitch, yaw: newYaw, roll: newRoll, throttle: newThrottle 
-      }));
-    }
-  };
-
-  const handleKeyUp = (e: KeyboardEvent) => {
-    let newPitch = telemetry.pitch;
-    let newYaw = telemetry.yaw;
-    let newThrottle = telemetry.throttle;
-    let newRoll = telemetry.roll;
-
-    if (e.code === 'KeyW' || e.code === 'KeyS') newPitch = 0;
-    if (e.code === 'KeyA' || e.code === 'KeyD') newYaw = 0;
-    if (e.code === 'KeyE' || e.code === 'ShiftLeft') newThrottle = 0;
-
-    if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
-      wsRef.current.send(JSON.stringify({ 
-          command: 'steer', pitch: newPitch, yaw: newYaw, roll: newRoll, throttle: newThrottle 
-      }));
-    }
-  };
+      if (e.code === 'Space') {
+        e.preventDefault();
+        activeKeys.current.clear();
+        if (!e.repeat && wsRef.current?.readyState === WebSocket.OPEN) {
+          wsRef.current.send(JSON.stringify({ command: 'emergency_stop' }));
+        }
+        return;
+      }
+      if (!steeringKeys.has(e.code)) return;
+      activeKeys.current.add(e.code);
+      sendSteering();
+    };
+    const handleKeyUp = (e: KeyboardEvent) => {
+      if (!steeringKeys.has(e.code)) return;
+      activeKeys.current.delete(e.code);
+      sendSteering();
+    };
+    const handleBlur = () => {
+      activeKeys.current.clear();
+      sendSteering();
+    };
 
     window.addEventListener('keydown', handleKeyDown);
     window.addEventListener('keyup', handleKeyUp);
+    window.addEventListener('blur', handleBlur);
     
     return () => {
       window.removeEventListener('keydown', handleKeyDown);
       window.removeEventListener('keyup', handleKeyUp);
+      window.removeEventListener('blur', handleBlur);
     };
   }, []);
 
@@ -165,10 +143,10 @@ function App() {
         </div>
 
         <div style={{ marginBottom: '1rem' }}>
-          <p><strong>PID Throttle Power (Camera Y-Axis):</strong> {telemetry.throttle}</p>
+          <p><strong>Throttle (vertical movement disabled):</strong> {telemetry.throttle}</p>
           <progress value={telemetry.throttle + 100} max="200" style={{ width: '100%' }}></progress>
           <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '0.8rem', color: '#888' }}>
-            <span>-100 (Down)</span><span>0</span><span>+100 (Up)</span>
+            <span>Disabled</span><span>0</span><span>Disabled</span>
           </div>
         </div>
 

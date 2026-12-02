@@ -166,8 +166,7 @@ def process_video_frames():
         is_keyboard_driving = (
             drone.keyboard_pitch != 0 or
             drone.keyboard_yaw != 0 or
-            drone.keyboard_roll != 0 or
-            drone.keyboard_throttle != 0
+            drone.keyboard_roll != 0
         )
 
         # auto-hover only if no hand tracking and no keys held
@@ -186,7 +185,7 @@ def process_video_frames():
                 "roll": drone.keyboard_roll,
                 "pitch": drone.keyboard_pitch,
                 "yaw": drone.keyboard_yaw,
-                "throttle": drone.keyboard_throttle
+                "throttle": 0
             })
 
         # zero out graphs when grounded
@@ -220,7 +219,7 @@ async def websocket_endpoint(websocket: WebSocket):
                 if cmd == "emergency_stop":
                     drone.emergency_stop()
                 elif cmd == "flip":
-                    drone.flip("l") # barrel roll
+                    drone.flip("l") # Disabled by flight controller
                 elif cmd == "takeoff":
                     drone.takeoff()
                 elif cmd == "land":
@@ -229,7 +228,7 @@ async def websocket_endpoint(websocket: WebSocket):
                     pitch = data.get("pitch", 0)
                     yaw = data.get("yaw", 0)
                     roll = data.get("roll", 0)
-                    throttle = data.get("throttle", 0)
+                    throttle = 0  # Ignore client altitude commands.
                     drone.update_keyboard_steering(pitch, yaw, roll, throttle)
                     telemetry_data["pitch"] = pitch
                     telemetry_data["yaw"] = yaw

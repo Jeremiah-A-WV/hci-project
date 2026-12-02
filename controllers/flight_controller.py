@@ -102,7 +102,6 @@ class FlightController:
 
         # pids for 1-hand camera tracking
         self.roll_pid = PIDController(150, 5, 15)
-        self.throttle_pid = PIDController(150, 5, 15)
 
         # full keyboard steering states
         self.keyboard_pitch = 0
@@ -161,11 +160,14 @@ class FlightController:
                 action = cmd.get("action")
 
                 if action == "takeoff":
-                    self.play_sound("takeoff")
+                    self._reset_controls()
                     self.drone.takeoff()
                     if self.state != FlightState.EMERGENCY:
-                        self.state = FlightState.HOVERING
-                        self.drone.set_drone_LED(0, 255, 0, 100) # start green
+                        self._reset_controls()
+                        self.drone.hover()
+                        if self.state != FlightState.EMERGENCY:
+                            self.state = FlightState.HOVERING
+                            self.drone.set_drone_LED(0, 255, 0, 100)
                 elif action == "land":
                     self.is_braking = False
                     self.cached_front_dist = 999
@@ -176,7 +178,6 @@ class FlightController:
                 elif action == "hover":
                     self.smoother.reset()
                     self.roll_pid.reset()
-                    self.throttle_pid.reset()
                     if self.is_braking:
                         self.drone.set_drone_LED(0, 255, 0, 100)
                         self.is_braking = False
@@ -215,21 +216,9 @@ class FlightController:
                     self.drone.set_roll(cmd["roll"])
                     self.drone.set_pitch(pitch)
                     self.drone.set_yaw(cmd["yaw"])
-                    self.drone.set_throttle(cmd["throttle"])
+                    # Diagnostic lock: never send application vertical movement.
+                    self.drone.set_throttle(0)
                     self.drone.move()
-                elif action == "flip":
-                    # hop-and-flip for tighter rolls
-                    self.state = FlightState.NAVIGATING
-                    self.play_sound("flip")
-                    self.drone.set_pitch(0)
-                    self.drone.set_roll(0)
-                    self.drone.set_yaw(0)
-                    self.drone.set_throttle(70)
-                    self.drone.move()
-                    time.sleep(0.2)
-                    self.drone.flip(cmd.get("direction", "l"))
-                    if self.state != FlightState.EMERGENCY:
-                        self.state = FlightState.HOVERING
 
                 self.command_queue.task_done()
 
@@ -246,6 +235,18 @@ class FlightController:
             except queue.Empty:
                 pass
         self.command_queue.put(cmd_dict)
+
+    def _reset_controls(self):
+        self.keyboard_pitch = 0
+        self.keyboard_yaw = 0
+        self.keyboard_roll = 0
+        self.keyboard_throttle = 0
+        self.smoother.reset()
+        self.roll_pid.reset()
+        self.drone.set_roll(0)
+        self.drone.set_pitch(0)
+        self.drone.set_yaw(0)
+        self.drone.set_throttle(0)
 
     def takeoff(self):
         if self.state == FlightState.LANDED:
@@ -273,14 +274,13 @@ class FlightController:
             self.play_sound("emergency", force=True)
 
     def flip(self, direction="l"):
-        if self.state in [FlightState.HOVERING, FlightState.NAVIGATING]:
-            self._send_command({"action": "flip", "direction": direction})
+        print("Flips disabled for flight safety.")
 
     def update_keyboard_steering(self, pitch, yaw, roll=0, throttle=0):
         self.keyboard_pitch = pitch
         self.keyboard_yaw = yaw
         self.keyboard_roll = roll
-        self.keyboard_throttle = throttle
+        self.keyboard_throttle = 0
 
     def navigate_by_coordinates(self, norm_x, norm_y):
         # 1-hand finger tracking
@@ -291,13 +291,11 @@ class FlightController:
         pred_x, pred_y = self.smoother.update(norm_x, norm_y)
 
         err_x = pred_x - 0.5
-        err_y = 0.5 - pred_y
 
         if abs(err_x) < self.deadzone: err_x = 0.0
-        if abs(err_y) < self.deadzone: err_y = 0.0
 
         roll = self.roll_pid.compute(err_x)
-        throttle = self.throttle_pid.compute(err_y)
+        throttle = 0  # Vertical gesture navigation disabled.
 
         self._send_command({
             "action": "move",
